@@ -953,6 +953,9 @@ fn corner_block(app: &mut App, ui: &mut Ui, r: Rect, track: &crate::model::Track
     if cover.clicked() {
         app.actions.push(Action::TogglePlay);
     }
+    if cover.hovered() {
+        app.volume_wheel.pointed(art, None);
+    }
     let x = art.right() + 20.0;
     let w = (r.right() - x).max(40.0);
     let np = &look.now_playing;
@@ -1339,6 +1342,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         widgets::icon_at(ui, art.center(), if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY }, np.cover_play_px * 0.49 * grown, theme::with_alpha(Color32::WHITE, hover));
     }
     if cover.clicked() && on_art { app.actions.push(Action::TogglePlay); }
+    // The wheel over the cover sets the volume. Full screen's controls on it keep the pointer.
+    if cover.hovered() && on_art {
+        app.volume_wheel.pointed(hit, round.then(|| (art.center(), art.width() / 2.0)));
+    }
     if player {
         cover_player(app, ui, track, art, hit, (cr, radius), round, on_art, now);
     }
@@ -2224,11 +2231,12 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let fullscreen = app.fullscreen;
     let glass_chip = app.look().app.glass.instrumental;
     let quick_scroll = app.quick_lyric_scroll;
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false };
+    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
-    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0 } } else { view.show(ui, frame) };
+    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
     app.lyric_view = view;
+    copied_toast(app, out.copied);
     if let Some(s) = out.seek {
         // The line's time on the player's clock: `t` above, the other way round.
         let at = s + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
@@ -2297,24 +2305,28 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
 
 fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let mut copied = None;
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
         ui.label(egui::RichText::new(crate::tr!("player-lyrics-unsynced")).font(theme::regular(13.0)).color(theme::text_faint()));
         ui.add_space(14.0);
         let style = app.lyric_prefs.style(app.look());
         let size = style.plain_size().min(rect.width() / 14.0).max(18.0);
-        for l in &lyrics.lines {
+        for (i, l) in lyrics.lines.iter().enumerate() {
             let font = theme::lyric_font_for(&style.font, app.lyric_prefs.weight.unwrap_or(style.weight), size, &l.text);
             let color = theme::with_alpha(Color32::WHITE, 0.85);
-            if crate::bidi::has_rtl(&l.text) {
+            let resp = if crate::bidi::has_rtl(&l.text) {
                 // Wrapped in reading order, each row in display order; RTL lines start on the right.
                 let width = ui.available_width();
                 let g = super::widgets::galley_wrapped(ui, &l.text, font, color, width, usize::MAX);
-                let (r, _) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::hover());
+                // Right-click only: no Tab stop, as there's nothing for a key to do.
+                let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::CLICK);
                 let x = if crate::bidi::rtl_base(&l.text) { r.right() - g.size().x } else { r.left() };
                 ui.painter().galley(pos2(x, r.top()), g, color);
+                resp
             } else {
-                ui.label(egui::RichText::new(&l.text).font(font).color(color));
-            }
+                ui.add(egui::Label::new(egui::RichText::new(&l.text).font(font).color(color)).sense(Sense::CLICK))
+            };
+            copied = karaoke::copy_menu(&resp, lyrics, i).or(copied);
             ui.add_space(size * 0.25);
         }
         if let Some(c) = &lyrics.unison {
@@ -2323,6 +2335,15 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         }
         ui.add_space(80.0);
     });
+    copied_toast(app, copied);
+}
+
+fn copied_toast(app: &mut App, copied: Option<karaoke::Copied>) {
+    match copied {
+        Some(karaoke::Copied::Line) => app.toast(crate::tr!("player-lyric-line-copied")),
+        Some(karaoke::Copied::Lyrics) => app.toast(crate::tr!("player-lyrics-copied")),
+        None => {}
+    }
 }
 
 /// Unison's credit under its unsynced lyrics, as the synced view has it: "Lyrics from
